@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Verificador de Identidad (1 archivo)</title>
+  <meta name="theme-color" content="#2563eb" />
+  <style>
+    :root{--ok:#18a957;--bad:#d93025;--bg:#0f172a;--card:#111827;--text:#e5e7eb;--muted:#94a3b8;--accent:#2563eb}
+    *{box-sizing:border-box}body{margin:0;font-family:system-ui,Segoe UI,Roboto,Arial,sans-serif;background:var(--bg);color:var(--text)}
+    header,footer{padding:16px;text-align:center}.panel{background:var(--card);margin:12px;padding:16px;border-radius:12px;border:1px solid #1f2937}
+    .camera{position:relative;width:100%;max-width:480px;margin:0 auto;border-radius:12px;overflow:hidden;border:1px solid #1f2937}
+    video{width:100%;height:auto;background:#000}.overlay{position:absolute;inset:0;pointer-events:none;border:2px dashed rgba(255,255,255,.25)}
+    .controls{display:flex;gap:8px;align-items:center;justify-content:center;margin-top:8px;flex-wrap:wrap}
+    button{background:var(--accent);color:#fff;border:none;padding:10px 14px;border-radius:8px;cursor:pointer}
+    button[disabled]{opacity:.5;cursor:not-allowed}.manual{display:grid;gap:8px;max-width:480px;margin:8px auto 0}
+    .indicator{font-size:48px;font-weight:800;text-align:center;padding:12px;border-radius:12px;background:#0b1220;border:1px solid #1f2937}
+    .check{color:var(--ok)}.cross{color:var(--bad)}.match-info{margin-top:8px;color:var(--muted);text-align:center}
+    #baseStatus{color:var(--muted)}
+  </style>
+  <script>
+    // Limpia cualquier Service Worker previo que pudiera estar cacheando HTML/JS antiguos
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.getRegistrations && navigator.serviceWorker.getRegistrations().then(rs => rs.forEach(r => r.unregister()));
+    }
+  </script>
+  <!-- Librerías desde CDN -->
+  <script src="https://unpkg.com/tesseract.js@5.1.0/dist/tesseract.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.20.2/dist/xlsx.full.min.js"></script>
+</head>
+<body>
+  <header>
+    <h1>Verificador de Identidad</h1>
+    <p>Escanea DNI/NIE y compara con tu Excel. Todo ocurre en tu dispositivo.</p>
+  </header>
+
+  <section class="panel">
+    <h2>1) Cargar base (Excel)</h2>
+    <input id="excelInput" type="file" accept=".xlsx,.xls,.csv" />
+    <p id="baseStatus">Base no cargada.</p>
+  </section>
+
+  <section class="panel">
+    <h2>2) Cámara / Imagen</h2>
+    <div class="camera">
+      <video id="video" playsinline autoplay muted></video>
+      <canvas id="canvas" hidden></canvas>
+      <div class="overlay"></div>
+    </div>
+    <div class="controls">
+      <button id="startCamBtn">Iniciar cámara</button>
+      <button id="captureBtn" disabled>Escanear</button>
+      <label style="color:var(--muted)">
+        <input type="checkbox" id="focusDocToggle" /> Foco en número (recorte)
+      </label>
+      <span>o</span>
+      <input id="imageInput" type="file" accept="image/*" />
+    </div>
+    <details>
+      <summary>Entrada manual</summary>
+      <div class="manual">
+        <label>Número de documento</label>
+        <input id="manualDoc" placeholder="12345678Z o X1234567L" />
+        <label>Nombre completo</label>
+        <input id="manualName" placeholder="NOMBRE APELLIDO1 APELLIDO2" />
+        <button id="manualCheckBtn">Comprobar</button>
+      </div>
+    </details>
+  </section>
+
+  <section class="panel">
+    <h2>3) Resultado</h2>
+    <div id="indicator" class="indicator">—</div>
+    <div id="matchInfo" class="match-info"></div>
+  </section>
+
+  <footer>
+    <small>Este sistema no verifica autenticidad del documento; solo compara texto OCR con tu base.</small>
+  </footer>
+
+  <script>
+    // ===== Utilidades =====
+    const $ = sel => document.querySelector(sel);
+    const normalize = s => (s||"").toUpperCase()
+      .normalize("NFD").replace(/[\u0300-\u036f]/g,"")
+      .replace(/[^A-Z0-9 ]/g," ").replace(/\s+/g," ").trim();
+    const nifLetter = num => "TRWAGMYFPDXBNJZSQVHLCKE"[num%23];
+
+    function canonDoc(raw){
+      if(!raw) return null; let s = normalize(raw).replace(/\s+/g,"");
+      if(/^[XYZ]\d{7}[A-Z]$/.test(s)){
+        const map={X:"0",Y:"1",Z:"2"}; const num=parseInt(map[s[0]]+s.slice(1,8),10);
+        return nifLetter(num)===s.slice(-1)?s:null;
+      }
+      if(/^\d{8}[A-Z]$/.test(s)){
+        const num=parseInt(s.slice(0,8),10); return nifLetter(num)===s.slice(-1)?s:null;
+      }
+      return null;
+    }
+
+    function extractDocFromText(text){
+      const T=(text||"").toUpperCase();
+      const list=T.match(/\b(?:[XYZ]\d{7}[A-Z]|\d{8}[A-Z])\b/g)||[];
+      for(const c of list){ const ok=canonDoc(c); if(ok) return ok; }
+      return null;
+    }
+
+    function levenshtein(a,b){ a=a||""; b=b||""; const n=a.length,m=b.length; if(!n) return m; if(!m) return n;
+      const dp=new Array(m+1); for(let j=0;j<=m;j++) dp[j]=j;
+      for(let i=1;i<=n;i++){ let prev=dp[0]; dp[0]=i; for(let j=1;j<=m;j++){ const t=dp[j]; dp[j]=(a[i-1]===b[j-1])?prev:Math.min(prev+1,dp[j]+1,dp[j-1]+1); prev=t; } }
+      return dp[m];
+    }
+    function similarEnough(a,b){ const A=normalize(a),B=normalize(b); const d=levenshtein(A,B); const thr=Math.max(2,Math.round(Math.max(A.length,B.length)*0.10)); return {ok:d<=thr,d,thr}; }
+
+    function parseMRZ(text){ const lines=(text||"").split(/\r?\n/).map(l=>l.trim()); const mrz=lines.filter(l=>/^[A-Z0-9<]{25,}$/.test(l)); if(mrz.length<2) return null; const L1=mrz[mrz.length-2]; const m=L1.match(/([A-Z<]{10,})/); const name=m?m[1].replace(/<+/g," ").trim():null; return {name}; }
+
+    // ===== Estado base =====
+    let baseByDoc = new Map();
+    const baseStatus = $("#baseStatus"), indicator=$("#indicator"), matchInfo=$("#matchInfo");
+
+    function getCell(obj, keys){ const all=Object.keys(obj); for(const k of all){ const nk=normalize(k).replace(/\s+/g,""); for(const want of keys){ const nw=normalize(want).replace(/\s+/g,""); if(nk===nw) return obj[k]; } } return ""; }
+    function makeNamesFromRow(r){ const full=normalize([r.nombre,r.apellido1,r.apellido2].filter(Boolean).join(" ")); const short=normalize([r.nombre,r.apellido1].filter(Boolean).join(" ")); return {full,short}; }
+
+    function setResult(ok,info){ indicator.className="indicator "+(ok?"check":"cross"); indicator.textContent=ok?"✅ Coincide":"❌ No coincide"; matchInfo.textContent=info||""; }
+
+    async function loadExcel(file){ return new Promise((resolve,reject)=>{ if(!window.XLSX) return reject(new Error("XLSX no cargada")); const reader=new FileReader(); reader.onerror=()=>reject(reader.error); reader.onload=()=>{ try{ const wb=XLSX.read(new Uint8Array(reader.result),{type:"array"}); const ws=wb.Sheets[wb.SheetNames[0]]; const rows=XLSX.utils.sheet_to_json(ws,{defval:""}); baseByDoc.clear(); let raw=0,ok=0; for(const r of rows){ raw++; const documento=getCell(r,["documento","doc","dni","nif","nie"]); const nombre=getCell(r,["nombre","name"]); const apellido1=getCell(r,["apellido1","apellido 1","ap1","primer apellido"]); const apellido2=getCell(r,["apellido2","apellido 2","ap2","segundo apellido"]); const docCanon=canonDoc(documento); const {full,short}=makeNamesFromRow({nombre,apellido1,apellido2}); if(!docCanon) continue; if(!full && !short) continue; const item={doc:docCanon,full,short,originalRow:{documento,nombre,apellido1,apellido2}}; const arr=baseByDoc.get(docCanon)||[]; arr.push(item); baseByDoc.set(docCanon,arr); ok++; } resolve({raw,ok}); }catch(e){ reject(e); } }; reader.readAsArrayBuffer(file); }); }
+
+    function compareAgainstBase(docCanon,nameCanon){ const list=baseByDoc.get(docCanon); if(!list||!list.length) return setResult(false,`Documento ${docCanon} no está en la base.`); for(const r of list){ if(nameCanon===r.full || nameCanon===r.short) return setResult(true,"Documento y nombre coinciden (exacto)."); const s1=similarEnough(nameCanon,r.full), s2=similarEnough(nameCanon,r.short); if(s1.ok||s2.ok) return setResult(true,"Documento coincide y el nombre es similar (tolerancia aplicada)."); } const cands=list.map(r=>[r.originalRow.nombre,r.originalRow.apellido1,r.originalRow.apellido2].filter(Boolean).join(" ")).join(" · "); return setResult(false,`Documento encontrado, pero el nombre no coincide. En base: ${cands}`); }
+
+    // ===== Cámara & OCR =====
+    const video=$("#video"), canvas=$("#canvas"), focusDocToggle=$("#focusDocToggle");
+    async function grabVideoFrame(){ const track=video.srcObject?.getVideoTracks?.()[0]; if(!track) throw new Error("Cámara no iniciada."); if("ImageCapture" in window){ const imageCap=new ImageCapture(track); return await imageCap.grabFrame(); } else { const w=video.videoWidth,h=video.videoHeight; if(!w||!h) throw new Error("Vídeo no listo."); canvas.width=w; canvas.height=h; canvas.getContext("2d").drawImage(video,0,0,w,h); return await createImageBitmap(canvas); } }
+    function cropBitmapToROI(bitmap,roi){ const W=bitmap.width,H=bitmap.height; const sx=Math.max(0,Math.round(roi.x*W)), sy=Math.max(0,Math.round(roi.y*H)); const sw=Math.min(W-sx,Math.round(roi.w*W)), sh=Math.min(H-sy,Math.round(roi.h*H)); const c=document.createElement('canvas'); c.width=sw; c.height=sh; c.getContext('2d').drawImage(bitmap,sx,sy,sw,sh,0,0,sw,sh); return new Promise(res=>c.toBlob(b=>res({blob:b,width:sw,height:sh}),'image/jpeg',0.95)); }
+
+    async function ocrImage(imageBitmap){ const w=Math.min(1280,imageBitmap.width), scale=w/imageBitmap.width, h=Math.round(imageBitmap.height*scale); canvas.width=w; canvas.height=h; canvas.getContext("2d").drawImage(imageBitmap,0,0,w,h); const fullBlob=await new Promise(res=>canvas.toBlob(res,"image/jpeg",0.9)); const useROI=!!focusDocToggle?.checked; const roi={x:0.15,y:0.60,w:0.70,h:0.30}; const roiData=useROI?await cropBitmapToROI(imageBitmap,roi):null; if(!window.Tesseract) throw new Error("Tesseract no cargada."); const worker=await Tesseract.createWorker(); try{ await worker.setParameters({ tessedit_char_whitelist:"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789< " }); const {data:mrzData}=await worker.recognize(fullBlob,"eng"); const mrz=parseMRZ(mrzData.text||""); const targetBlob=roiData?.blob||fullBlob; await worker.setParameters({ tessedit_char_whitelist:"ABCDEFGHIJKLMNOPQRSTUVWXYZÁÉÍÓÚÑÜ 0123456789<" }); const {data}=await worker.recognize(targetBlob,"eng"); const docCanon=extractDocFromText(data.text||""); let nameLine=mrz?.name||""; if(!nameLine){ const {data:nameData}=await worker.recognize(fullBlob,"eng"); const t2=nameData.text||""; nameLine=t2.split(/\r?\n/).map(l=>l.trim()).filter(l=>l && /^[A-ZÁÉÍÓÚÑÜ\s]+$/.test(l)).sort((a,b)=>b.length-a.length)[0]||""; } await worker.terminate(); return {docCanon, nameCanon: normalize(nameLine)}; }catch(e){ await worker.terminate(); throw e; } }
+
+    // ===== Eventos =====
+    $("#excelInput").addEventListener("change", async e=>{ baseStatus.textContent="Cargando base..."; const f=e.target.files?.[0]; if(!f){ baseStatus.textContent="Base no cargada."; return; } try{ const {raw,ok}=await loadExcel(f); baseStatus.textContent = ok? `Base cargada. Registros válidos: ${ok} (leídos: ${raw}).` : "No se cargaron registros válidos. Revisa cabeceras o formato."; }catch(err){ console.error(err); baseStatus.textContent="Error al cargar el Excel. Revisa conexión (CDN) o el formato."; } });
+
+    $("#startCamBtn").addEventListener("click", async ()=>{ try{ const stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:"environment"},audio:false}); video.srcObject=stream; $("#captureBtn").disabled=false; }catch(e){ alert("No se pudo acceder a la cámara. Prueba Chrome (Android) o Safari (iOS) y permite el acceso."); } });
+
+    $("#captureBtn").addEventListener("click", async ()=>{ setResult(false,"Procesando imagen..."); try{ const bmp=await grabVideoFrame(); const {docCanon,nameCanon}=await ocrImage(bmp); if(!docCanon) return setResult(false,"No se pudo extraer un DNI/NIE válido."); if(!nameCanon) return setResult(false,"No se reconoció el nombre."); compareAgainstBase(docCanon,nameCanon); }catch(e){ console.error(e); setResult(false,"Error de OCR. Reintenta con mejor iluminación/encuadre."); } });
+
+    $("#imageInput").addEventListener("change", async e=>{ const f=e.target.files?.[0]; if(!f) return; setResult(false,"Procesando imagen..."); try{ const bmp=await createImageBitmap(f); const {docCanon,nameCanon}=await ocrImage(bmp); if(!docCanon) return setResult(false,"No se pudo extraer un DNI/NIE válido de la imagen."); if(!nameCanon) return setResult(false,"No se reconoció el nombre en la imagen."); compareAgainstBase(docCanon,nameCanon); }catch(err){ console.error(err); setResult(false,"Error de OCR con la imagen subida."); } });
+
+    $("#manualCheckBtn").addEventListener("click", ()=>{ const d=canonDoc($("#manualDoc").value); const n=normalize($("#manualName").value); if(!d) return setResult(false,"Documento no válido."); if(!n) return setResult(false,"Introduce un nombre válido."); compareAgainstBase(d,n); });
+
+    // Mensaje inicial
+    setResult(false, "Carga tu Excel para comenzar (cabeceras: documento, nombre, apellido1, apellido2). Todo ocurre en tu dispositivo.");
+  </script>
+</body>
+</html>
